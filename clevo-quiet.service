@@ -1,0 +1,14 @@
+[Unit]
+Description=Clevo Quiet Fan Daemon (Night Mode)
+After=multi-user.target
+
+[Service]
+Type=simple
+# max_duty=60%, temp_target=75C - tune as needed
+ExecStart=/usr/local/bin/clevo-fanctl daemon 60 75
+ExecStopPost=/usr/local/bin/clevo-fanctl auto
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=CPU Power Limiting (Disable Boost, Cap Freq)
+After=multi-user.target cpufreq.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -c 'echo 0 > /sys/devices/system/cpu/cpufreq/boost && cpupower frequency-set -u 3.6GHz -g powersave'
+ExecStop=/bin/bash -c 'echo 1 > /sys/devices/system/cpu/cpufreq/boost && cpupower frequency-set -u 4.43GHz -g schedutil'
+
+[Install]
+WantedBy=multi-user.target
