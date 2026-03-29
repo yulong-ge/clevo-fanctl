@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/io.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <time.h>
@@ -217,13 +218,34 @@ static void print_status(void) {
     printf("  GPU Fan RPM:      %d\n", gpu_rpms);
 }
 
+static int run_command(const char *file, const char *argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        execve(file, (char *const *)argv, NULL);
+        _exit(127);
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int check_service_active(const char *service) {
+    const char *argv[] = {"systemctl", "is-active", "--quiet", service, NULL};
+    return run_command("/bin/systemctl", argv) == 0;
+}
+
+static int stop_service(const char *service) {
+    const char *argv[] = {"systemctl", "stop", service, NULL};
+    return run_command("/bin/systemctl", argv);
+}
+
 static void stop_quiet_service_if_running(void) {
-    int rc = system("systemctl is-active --quiet clevo-quiet.service");
-    if (rc == 0) {
+    if (check_service_active("clevo-quiet.service")) {
         fprintf(stderr,
                 "Note: clevo-quiet.service is running and will override manual fan duty.\n");
         fprintf(stderr, "Stopping clevo-quiet.service to apply persistent manual set...\n");
-        if (system("systemctl stop clevo-quiet.service") != 0) {
+        if (stop_service("clevo-quiet.service") != 0) {
             fprintf(stderr,
                     "Warning: failed to stop clevo-quiet.service. Manual duty may be overridden.\n");
         }
@@ -354,7 +376,12 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "Usage: %s set <0-100>\n", argv[0]);
             return 1;
         }
-        int duty = atoi(argv[2]);
+        char *endptr;
+        long duty = strtol(argv[2], &endptr, 10);
+        if (*endptr != '\0' || duty < 0 || duty > 100) {
+            fprintf(stderr, "Error: duty must be 0-100\n");
+            return 1;
+        }
         stop_quiet_service_if_running();
         printf("Setting both fans to %d%%...\n", duty);
         ec_set_fan_duty(1, duty);
@@ -368,7 +395,12 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "Usage: %s set-cpu <0-100>\n", argv[0]);
             return 1;
         }
-        int duty = atoi(argv[2]);
+        char *endptr;
+        long duty = strtol(argv[2], &endptr, 10);
+        if (*endptr != '\0' || duty < 0 || duty > 100) {
+            fprintf(stderr, "Error: duty must be 0-100\n");
+            return 1;
+        }
         stop_quiet_service_if_running();
         printf("Setting CPU fan to %d%%...\n", duty);
         ec_set_fan_duty(1, duty);
@@ -379,7 +411,12 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "Usage: %s set-gpu <0-100>\n", argv[0]);
             return 1;
         }
-        int duty = atoi(argv[2]);
+        char *endptr;
+        long duty = strtol(argv[2], &endptr, 10);
+        if (*endptr != '\0' || duty < 0 || duty > 100) {
+            fprintf(stderr, "Error: duty must be 0-100\n");
+            return 1;
+        }
         stop_quiet_service_if_running();
         printf("Setting GPU fan to %d%%...\n", duty);
         ec_set_fan_duty(2, duty);
@@ -394,20 +431,33 @@ int main(int argc, char *argv[]) {
     else if (strcmp(argv[1], "daemon") == 0) {
         int max_duty = 80;
         int temp_target = 75;
-        if (argc >= 3) max_duty = atoi(argv[2]);
-        if (argc >= 4) temp_target = atoi(argv[3]);
-        if (max_duty < 30) max_duty = 30;
-        if (max_duty > 100) max_duty = 100;
-        if (temp_target < 50) temp_target = 50;
-        if (temp_target > 95) temp_target = 95;
+        if (argc >= 3) {
+            char *endptr;
+            long val = strtol(argv[2], &endptr, 10);
+            if (*endptr == '\0' && val >= 30 && val <= 100) max_duty = val;
+        }
+        if (argc >= 4) {
+            char *endptr;
+            long val = strtol(argv[3], &endptr, 10);
+            if (*endptr == '\0' && val >= 50 && val <= 95) temp_target = val;
+        }
         return run_daemon(max_duty, temp_target);
     }
     else if (strcmp(argv[1], "quiet") == 0) {
         int max_duty = 60;
         int temp_target = 75;
-        if (argc >= 3) max_duty = atoi(argv[2]);
-        if (argc >= 4) temp_target = atoi(argv[3]);
-        int rc = system("systemctl start clevo-quiet.service");
+        if (argc >= 3) {
+            char *endptr;
+            long val = strtol(argv[2], &endptr, 10);
+            if (*endptr == '\0' && val >= 30 && val <= 100) max_duty = val;
+        }
+        if (argc >= 4) {
+            char *endptr;
+            long val = strtol(argv[3], &endptr, 10);
+            if (*endptr == '\0' && val >= 50 && val <= 95) temp_target = val;
+        }
+        const char *argv_start[] = {"systemctl", "start", "clevo-quiet.service", NULL};
+        int rc = run_command("/bin/systemctl", argv_start);
         if (rc != 0) {
             fprintf(stderr, "Failed to start clevo-quiet.service, running daemon inline...\n");
             return run_daemon(max_duty, temp_target);
@@ -415,7 +465,8 @@ int main(int argc, char *argv[]) {
         printf("Quiet mode enabled (clevo-quiet.service started).\n");
     }
     else if (strcmp(argv[1], "stop") == 0 || strcmp(argv[1], "quit") == 0) {
-        (void)system("systemctl stop clevo-quiet.service");
+        const char *argv_stop[] = {"systemctl", "stop", "clevo-quiet.service", NULL};
+        run_command("/bin/systemctl", argv_stop);
         ec_set_auto(1);
         ec_set_auto(2);
         printf("Quiet daemon stopped, fan control returned to EC auto mode.\n");
