@@ -50,7 +50,7 @@
 #define EC_REG_GPU_FAN_RPMS_HI  0xD2
 #define EC_REG_GPU_FAN_RPMS_LO  0xD3
 
-static volatile int g_exit = 0;
+static volatile sig_atomic_t g_exit = 0;
 
 static void on_signal(int signum) {
     g_exit = 1;
