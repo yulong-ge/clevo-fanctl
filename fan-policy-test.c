@@ -239,6 +239,71 @@ static void test_config_parser(void) {
     fp = fmemopen((void *)bad_key, strlen(bad_key), "r");
     assert(fan_config_load_stream(fp, &cfg, err, sizeof(err)) != 0);
     fclose(fp);
+
+    const char *good_cpu =
+        "[day]\n"
+        "cpu_manage = 1\n"
+        "cpu_boost = 1\n"
+        "cpu_governor = schedutil\n"
+        "cpu_max_khz = 3600000\n"
+        "boost_shed_cpu_c = 86.0\n"
+        "boost_resume_cpu_c = 78.0\n";
+    fp = fmemopen((void *)good_cpu, strlen(good_cpu), "r");
+    assert(fan_config_load_stream(fp, &cfg, err, sizeof(err)) == 0);
+    fclose(fp);
+    assert(cfg.day_profile.cpu_boost == 1);
+    assert(strcmp(cfg.day_profile.cpu_governor, "schedutil") == 0);
+    assert(cfg.day_profile.cpu_max_khz == 3600000);
+
+    const char *bad_gov = "[day]\ncpu_governor = bogus\n";
+    fp = fmemopen((void *)bad_gov, strlen(bad_gov), "r");
+    assert(fan_config_load_stream(fp, &cfg, err, sizeof(err)) != 0);
+    fclose(fp);
+
+    const char *bad_shed = "[day]\nboost_shed_cpu_c = 80.0\nboost_resume_cpu_c = 82.0\n";
+    fp = fmemopen((void *)bad_shed, strlen(bad_shed), "r");
+    assert(fan_config_load_stream(fp, &cfg, err, sizeof(err)) != 0);
+    fclose(fp);
+}
+
+static void test_cpu_policy_and_boost_shedding(void) {
+    struct fan_config cfg;
+    fan_config_init_defaults(&cfg);
+    struct fan_controller ctrl = {0};
+
+    /* Default DAY: P0_dyn (boost=0, schedutil, 3.60GHz) */
+    struct fan_decision d_day = fan_controller_step(&ctrl, &cfg, 65.0, 1, 55.0, 1, FAN_MODE_DAY);
+    assert(d_day.cpu_manage == 1);
+    assert(d_day.cpu_boost == 0);
+    assert(strcmp(d_day.cpu_governor, "schedutil") == 0);
+    assert(d_day.cpu_max_khz == 3600000);
+
+    /* Default SLEEP: P2_lock (boost=0, powersave, 2.20GHz) */
+    struct fan_decision d_sleep = fan_controller_step(&ctrl, &cfg, 70.0, 1, 58.0, 1, FAN_MODE_SLEEP);
+    assert(d_sleep.cpu_manage == 1);
+    assert(d_sleep.cpu_boost == 0);
+    assert(strcmp(d_sleep.cpu_governor, "powersave") == 0);
+    assert(d_sleep.cpu_max_khz == 2200000);
+
+    /* Closed-loop thermal boost-shedding when boost is enabled in DAY */
+    cfg.day_profile.cpu_boost = 1;
+    struct fan_controller ctrl2 = {0};
+    struct fan_decision b1 = fan_controller_step(&ctrl2, &cfg, 70.0, 1, 55.0, 1, FAN_MODE_DAY);
+    assert(b1.cpu_boost == 1 && b1.boost_shed_active == 0);
+    for (int i = 0; i < 6; ++i) {
+        b1 = fan_controller_step(&ctrl2, &cfg, 88.0, 1, 55.0, 1, FAN_MODE_DAY);
+    }
+    assert(b1.boost_shed_active == 1 && b1.cpu_boost == 0);
+    /* Remains shed inside hysteresis band (80C > 78C resume) */
+    for (int i = 0; i < 6; ++i) {
+        b1 = fan_controller_step(&ctrl2, &cfg, 80.0, 1, 55.0, 1, FAN_MODE_DAY);
+    }
+    assert(b1.boost_shed_active == 1 && b1.cpu_boost == 0);
+    /* Resumes boost once cooled below boost_resume_cpu_c (78C) */
+    for (int i = 0; i < 10; ++i) {
+        b1 = fan_controller_step(&ctrl2, &cfg, 74.0, 1, 55.0, 1, FAN_MODE_DAY);
+    }
+    assert(b1.boost_shed_active == 0 && b1.cpu_boost == 1);
 }
 
 int main(void) {
@@ -251,6 +316,7 @@ int main(void) {
     test_tier2_critical_emergency_and_recovery();
     test_mode_transition_smoothness();
     test_config_parser();
-    puts("All 9 adaptive fan policy & config test suites passed.");
+    test_cpu_policy_and_boost_shedding();
+    puts("All 10 adaptive fan & CPU power policy test suites passed.");
     return 0;
 }

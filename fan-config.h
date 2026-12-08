@@ -128,6 +128,28 @@ static inline int fan_cfg_apply_profile_kv(struct fan_profile *p, const char *ke
         return fan_cfg_parse_double(val, 0.0, 100.0, &p->soft_guard_max_duty);
     } else if (strcmp(key, "soft_guard_slew_up") == 0) {
         return fan_cfg_parse_double(val, 0.05, 100.0, &p->soft_guard_slew_up);
+    } else if (strcmp(key, "cpu_manage") == 0) {
+        return fan_cfg_parse_int(val, 0, 1, &p->cpu_manage);
+    } else if (strcmp(key, "cpu_boost") == 0) {
+        return fan_cfg_parse_int(val, 0, 1, &p->cpu_boost);
+    } else if (strcmp(key, "cpu_governor") == 0) {
+        if (strcmp(val, "powersave") != 0 && strcmp(val, "schedutil") != 0 &&
+            strcmp(val, "ondemand") != 0 && strcmp(val, "conservative") != 0 &&
+            strcmp(val, "performance") != 0) {
+            return -1;
+        }
+        snprintf(p->cpu_governor, sizeof(p->cpu_governor), "%s", val);
+        return 0;
+    } else if (strcmp(key, "cpu_max_khz") == 0) {
+        if (strcmp(val, "0") == 0) {
+            p->cpu_max_khz = 0;
+            return 0;
+        }
+        return fan_cfg_parse_int(val, 1000000, 6000000, &p->cpu_max_khz);
+    } else if (strcmp(key, "boost_shed_cpu_c") == 0) {
+        return fan_cfg_parse_double(val, 0.0, 110.0, &p->boost_shed_cpu_c);
+    } else if (strcmp(key, "boost_resume_cpu_c") == 0) {
+        return fan_cfg_parse_double(val, 0.0, 110.0, &p->boost_resume_cpu_c);
     }
     return -1;
 }
@@ -166,6 +188,10 @@ static inline int fan_config_validate(const struct fan_config *cfg, char *errbuf
         }
         if (p->soft_guard_gpu_c > 0.0 && p->soft_guard_exit_gpu_c >= p->soft_guard_gpu_c) {
             snprintf(errbuf, errlen, "profile %s: soft_guard_exit_gpu_c >= soft_guard_gpu_c", p->name);
+            return -1;
+        }
+        if (p->boost_shed_cpu_c > 0.0 && p->boost_resume_cpu_c >= p->boost_shed_cpu_c) {
+            snprintf(errbuf, errlen, "profile %s: boost_resume_cpu_c >= boost_shed_cpu_c", p->name);
             return -1;
         }
     }

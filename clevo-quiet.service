@@ -1,5 +1,5 @@
 [Unit]
-Description=Clevo Adaptive Fan Control Daemon (Sleep Quiet / Day Cooling)
+Description=Clevo Adaptive Thermal & Power Daemon (Sleep Quiet / Day Performance)
 After=multi-user.target
 
 [Service]
@@ -12,3 +12,4 @@ RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
+Alias=clevo-thermal.service

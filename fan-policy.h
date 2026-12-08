@@ -48,6 +48,14 @@ struct fan_profile {
     double min_gpu_duty;
     double max_gpu_duty;
 
+    /* CPU power / frequency policy (managed alongside fan profile) */
+    int cpu_manage;
+    int cpu_boost;
+    char cpu_governor[24];
+    int cpu_max_khz;
+    double boost_shed_cpu_c;
+    double boost_resume_cpu_c;
+
     /* Shared-heatpipe cross-cooling:
      * gpu_floor_from_cpu = cpu_duty * cpu_to_gpu_cross_ratio + cpu_to_gpu_cross_offset
      * cpu_floor_from_gpu = gpu_duty * gpu_to_cpu_cross_ratio
@@ -105,6 +113,7 @@ struct fan_controller {
 
     int soft_guard_active;
     int emergency_active;
+    int boost_shed_active;
     int crit_high_streak;
     int crit_cool_streak;
 };
@@ -116,6 +125,11 @@ struct fan_decision {
     int emergency_active;
     int soft_guard_active;
     int gpu_degraded;
+    int cpu_manage;
+    int cpu_boost;
+    int cpu_max_khz;
+    char cpu_governor[24];
+    int boost_shed_active;
     double t_cpu_slow;
     double t_cpu_fast;
     double t_gpu_slow;
@@ -264,7 +278,14 @@ static inline void fan_config_init_defaults(struct fan_config *cfg) {
     sp->soft_guard_max_duty = 85.0;
     sp->soft_guard_slew_up = 1.50;
 
-    /* Day Profile (07:30 - 01:00): Strong cooling, fast response, low temps */
+    sp->cpu_manage = 1;
+    sp->cpu_boost = 0;
+    snprintf(sp->cpu_governor, sizeof(sp->cpu_governor), "powersave");
+    sp->cpu_max_khz = 2200000;
+    sp->boost_shed_cpu_c = 0.0;
+    sp->boost_resume_cpu_c = 0.0;
+
+    /* Day Profile (07:30 - 01:00): Strong cooling + optimal P0_dyn (2.20-3.60GHz @ 0.90-1.10V) */
     struct fan_profile *dp = &cfg->day_profile;
     snprintf(dp->name, sizeof(dp->name), "day");
     dp->cpu_curve[0] = (struct fan_point){50.0, 35.0};
@@ -301,6 +322,54 @@ static inline void fan_config_init_defaults(struct fan_config *cfg) {
     dp->soft_guard_exit_gpu_c = 0.0;
     dp->soft_guard_max_duty = 100.0;
     dp->soft_guard_slew_up = 6.0;
+
+    dp->cpu_manage = 1;
+    dp->cpu_boost = 0;
+    snprintf(dp->cpu_governor, sizeof(dp->cpu_governor), "schedutil");
+    dp->cpu_max_khz = 3600000;
+    dp->boost_shed_cpu_c = 86.0;
+    dp->boost_resume_cpu_c = 78.0;
+}
+
+static inline void fan_resolve_cpu_policy(struct fan_controller *ctrl,
+                                          const struct fan_profile *prof,
+                                          int emergency,
+                                          int soft_guard,
+                                          struct fan_decision *out) {
+    out->cpu_manage = prof->cpu_manage;
+    if (!prof->cpu_manage) {
+        out->cpu_boost = 0;
+        out->cpu_max_khz = 0;
+        out->cpu_governor[0] = '\0';
+        out->boost_shed_active = 0;
+        return;
+    }
+
+    int eff_boost = prof->cpu_boost;
+    int eff_max_khz = prof->cpu_max_khz;
+    snprintf(out->cpu_governor, sizeof(out->cpu_governor), "%s", prof->cpu_governor);
+
+    if (prof->boost_shed_cpu_c > 0.0) {
+        if (!ctrl->boost_shed_active && ctrl->t_cpu_fast >= prof->boost_shed_cpu_c) {
+            ctrl->boost_shed_active = 1;
+        } else if (ctrl->boost_shed_active && ctrl->t_cpu_fast <= prof->boost_resume_cpu_c) {
+            ctrl->boost_shed_active = 0;
+        }
+    } else {
+        ctrl->boost_shed_active = 0;
+    }
+
+    if (emergency || soft_guard || ctrl->boost_shed_active) {
+        eff_boost = 0;
+        if (soft_guard) {
+            snprintf(out->cpu_governor, sizeof(out->cpu_governor), "powersave");
+            if (eff_max_khz == 0 || eff_max_khz > 2200000) eff_max_khz = 2200000;
+        }
+    }
+
+    out->cpu_boost = eff_boost;
+    out->cpu_max_khz = eff_max_khz;
+    out->boost_shed_active = ctrl->boost_shed_active;
 }
 
 static inline struct fan_decision fan_controller_step(struct fan_controller *ctrl,
@@ -324,6 +393,7 @@ static inline struct fan_decision fan_controller_step(struct fan_controller *ctr
         out.cpu_duty = FAN_AUTO;
         out.gpu_duty = FAN_AUTO;
         out.emergency_active = 1;
+        fan_resolve_cpu_policy(ctrl, prof, 1, 0, &out);
         return out;
     }
 
@@ -399,6 +469,7 @@ static inline struct fan_decision fan_controller_step(struct fan_controller *ctr
             out.raw_cpu_duty = 100.0;
             out.raw_gpu_duty = 100.0;
             out.emergency_active = 1;
+            fan_resolve_cpu_policy(ctrl, prof, 1, 0, &out);
             return out;
         }
     } else {
@@ -422,6 +493,7 @@ static inline struct fan_decision fan_controller_step(struct fan_controller *ctr
             out.raw_cpu_duty = 100.0;
             out.raw_gpu_duty = 100.0;
             out.emergency_active = 1;
+            fan_resolve_cpu_policy(ctrl, prof, 1, 0, &out);
             return out;
         }
     }
@@ -500,6 +572,7 @@ static inline struct fan_decision fan_controller_step(struct fan_controller *ctr
     out.soft_guard_active = ctrl->soft_guard_active;
     out.raw_cpu_duty = raw_cpu;
     out.raw_gpu_duty = raw_gpu;
+    fan_resolve_cpu_policy(ctrl, prof, 0, ctrl->soft_guard_active, &out);
     return out;
 }
 

@@ -361,6 +361,110 @@ static int read_hwmon_temp(const char *chip_name, const char *input_file, double
     return found;
 }
 
+/* --- CPU sysfs power & frequency helpers --- */
+
+static int read_sysfs_int(const char *path, int *out_val) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return -1;
+    int v = 0;
+    int ok = (fscanf(fp, "%d", &v) == 1);
+    fclose(fp);
+    if (!ok) return -1;
+    *out_val = v;
+    return 0;
+}
+
+static int read_sysfs_str(const char *path, char *buf, size_t len) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return -1;
+    if (!fgets(buf, (int)len, fp)) {
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+    size_t n = strlen(buf);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+        buf[--n] = '\0';
+    }
+    return 0;
+}
+
+static int write_sysfs_str(const char *path, const char *val) {
+    FILE *fp = fopen(path, "w");
+    if (!fp) {
+        fprintf(stderr, "Failed to open %s for write: %s\n", path, strerror(errno));
+        return -1;
+    }
+    int rc = (fprintf(fp, "%s\n", val) > 0) ? 0 : -1;
+    if (fclose(fp) != 0 || rc != 0) {
+        fprintf(stderr, "Failed to write '%s' to %s: %s\n", val, path, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int resolve_clamped_khz(int requested_khz) {
+    int hw_min = 0, hw_max = 0;
+    if (read_sysfs_int("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq", &hw_min) != 0 ||
+        read_sysfs_int("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", &hw_max) != 0) {
+        return requested_khz;
+    }
+    if (requested_khz <= 0) return hw_max;
+    if (requested_khz < hw_min) return hw_min;
+    if (requested_khz > hw_max) return hw_max;
+    return requested_khz;
+}
+
+static int apply_cpu_policy(int boost, const char *governor, int max_khz) {
+    int rc = 0;
+    if (access("/sys/devices/system/cpu/cpufreq/boost", W_OK) == 0) {
+        if (write_sysfs_str("/sys/devices/system/cpu/cpufreq/boost", boost ? "1" : "0") != 0) {
+            rc = -1;
+        }
+    }
+
+    int target_khz = resolve_clamped_khz(max_khz);
+    char khz_str[32];
+    snprintf(khz_str, sizeof(khz_str), "%d", target_khz);
+
+    glob_t g_gov;
+    if (glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor", 0, NULL, &g_gov) == 0) {
+        for (size_t i = 0; i < g_gov.gl_pathc; ++i) {
+            if (write_sysfs_str(g_gov.gl_pathv[i], governor) != 0) rc = -1;
+        }
+        globfree(&g_gov);
+    }
+
+    glob_t g_max;
+    if (glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_max_freq", 0, NULL, &g_max) == 0) {
+        for (size_t i = 0; i < g_max.gl_pathc; ++i) {
+            if (write_sysfs_str(g_max.gl_pathv[i], khz_str) != 0) rc = -1;
+        }
+        globfree(&g_max);
+    }
+    return rc;
+}
+
+static void read_cpu_policy_snapshot(int *boost, char *gov, size_t gov_len,
+                                     int *cur_khz, int *max_khz) {
+    if (boost) {
+        *boost = -1;
+        read_sysfs_int("/sys/devices/system/cpu/cpufreq/boost", boost);
+    }
+    if (gov && gov_len > 0) {
+        gov[0] = '\0';
+        read_sysfs_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", gov, gov_len);
+    }
+    if (cur_khz) {
+        *cur_khz = 0;
+        read_sysfs_int("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", cur_khz);
+    }
+    if (max_khz) {
+        *max_khz = 0;
+        read_sysfs_int("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", max_khz);
+    }
+}
+
 /* --- Service / PID / Override / State helpers --- */
 
 static int run_external(const char *file, const char *argv[]) {
@@ -471,7 +575,12 @@ static void write_state_file(const char *config_path,
             "gpu_duty=%d\n"
             "soft_guard=%d\n"
             "emergency=%d\n"
-            "gpu_degraded=%d\n",
+            "gpu_degraded=%d\n"
+            "cpu_manage=%d\n"
+            "cpu_boost=%d\n"
+            "cpu_governor=%s\n"
+            "cpu_max_khz=%d\n"
+            "boost_shed=%d\n",
             (long)getpid(),
             (long long)now,
             config_path ? config_path : "builtin",
@@ -482,7 +591,10 @@ static void write_state_file(const char *config_path,
             cfg->schedule.sleep_end_min / 60, cfg->schedule.sleep_end_min % 60,
             dec->t_cpu_slow, dec->t_cpu_fast, dec->t_gpu_slow, dec->t_gpu_fast,
             dec->cpu_duty, dec->gpu_duty,
-            dec->soft_guard_active, dec->emergency_active, dec->gpu_degraded);
+            dec->soft_guard_active, dec->emergency_active, dec->gpu_degraded,
+            dec->cpu_manage, dec->cpu_boost,
+            dec->cpu_manage ? dec->cpu_governor : "unmanaged",
+            dec->cpu_max_khz, dec->boost_shed_active);
     fclose(fp);
     rename(tmp, DAEMON_STATE_PATH);
 }
@@ -532,6 +644,14 @@ static void print_status(void) {
            ec.cpu_duty, ec.cpu_duty, ec.gpu_duty);
     printf("  CPU Fan RPM:      %d\n", ec.cpu_rpm);
     printf("  GPU Fan RPM:      %d\n", ec.gpu_rpm);
+
+    int cpu_boost = -1, cpu_cur_khz = 0, cpu_max_khz = 0;
+    char cpu_gov[32] = {0};
+    read_cpu_policy_snapshot(&cpu_boost, cpu_gov, sizeof(cpu_gov), &cpu_cur_khz, &cpu_max_khz);
+    if (cpu_gov[0]) {
+        printf("  CPU Freq/Power:   cur=%.2f GHz, max=%.2f GHz, gov=%s, boost=%d\n",
+               cpu_cur_khz / 1e6, cpu_max_khz / 1e6, cpu_gov, cpu_boost);
+    }
 
     pid_t dpid = 0;
     if (read_daemon_pid(&dpid) == 0) {
@@ -625,9 +745,14 @@ static int run_daemon(const char *config_path, int require_file,
 
     int applied_cpu = FAN_AUTO;
     int applied_gpu = FAN_AUTO;
+    int applied_cpu_manage = -1;
+    int applied_cpu_boost = -1;
+    int applied_cpu_max_khz = -1;
+    char applied_cpu_gov[24] = {0};
     enum fan_mode prev_mode = FAN_MODE_DAY;
     int prev_soft_guard = 0;
     int prev_emergency = 0;
+    int prev_boost_shed = 0;
     int first_loop = 1;
 
     int ec_fail_streak = 0;
@@ -743,6 +868,49 @@ static int run_daemon(const char *config_path, int require_file,
                     ts, dec.emergency_active ? action : "RECOVERED",
                     cpu_c, gpu_c);
             prev_emergency = dec.emergency_active;
+        }
+
+        if (dec.boost_shed_active != prev_boost_shed) {
+            printf("[%s] BoostShed=%s (T_cpu_fast=%.1fC)\n",
+                   ts, dec.boost_shed_active ? "ENGAGED" : "CLEARED", dec.t_cpu_fast);
+            prev_boost_shed = dec.boost_shed_active;
+        }
+
+        int cpu_policy_changed = dec.cpu_manage &&
+            (applied_cpu_manage != dec.cpu_manage ||
+             applied_cpu_boost != dec.cpu_boost ||
+             applied_cpu_max_khz != dec.cpu_max_khz ||
+             strcmp(applied_cpu_gov, dec.cpu_governor) != 0);
+
+        int cpu_drifted = 0;
+        if (dec.cpu_manage && !cpu_policy_changed &&
+            last_ec_refresh > 0 && (now_wall - last_ec_refresh) >= cfg.ec_refresh_seconds) {
+            int cur_boost = -1, cur_max = 0;
+            char cur_gov[24] = {0};
+            read_cpu_policy_snapshot(&cur_boost, cur_gov, sizeof(cur_gov), NULL, &cur_max);
+            int target_khz = resolve_clamped_khz(dec.cpu_max_khz);
+            if ((cur_boost >= 0 && cur_boost != dec.cpu_boost) ||
+                (cur_gov[0] && strcmp(cur_gov, dec.cpu_governor) != 0) ||
+                (cur_max > 0 && abs(cur_max - target_khz) > 50000)) {
+                cpu_drifted = 1;
+            }
+        }
+
+        if (cpu_policy_changed || cpu_drifted) {
+            if (apply_cpu_policy(dec.cpu_boost, dec.cpu_governor, dec.cpu_max_khz) == 0) {
+                int clamped = resolve_clamped_khz(dec.cpu_max_khz);
+                printf("[%s] %sCPU Power -> boost=%d gov=%s max=%.2fGHz\n",
+                       ts, cpu_drifted && !cpu_policy_changed ? "[CPU_RESYNC] " : "",
+                       dec.cpu_boost, dec.cpu_governor, clamped / 1e6);
+                applied_cpu_manage = dec.cpu_manage;
+                applied_cpu_boost = dec.cpu_boost;
+                applied_cpu_max_khz = dec.cpu_max_khz;
+                snprintf(applied_cpu_gov, sizeof(applied_cpu_gov), "%s", dec.cpu_governor);
+                write_state_file(config_path, &cfg, &ov, &dec, now_wall);
+                last_state_write = now_wall;
+            }
+        } else if (!dec.cpu_manage && applied_cpu_manage != 0) {
+            applied_cpu_manage = 0;
         }
 
         int duty_changed = (dec.cpu_duty != applied_cpu || dec.gpu_duty != applied_gpu);

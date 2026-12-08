@@ -1,44 +1,35 @@
-# Clevo NH5xAx Adaptive Dual-Schedule Fan Control
+# Clevo NH5xAx Unified Thermal & CPU Power Control
 
-`clevo-fanctl` is a lightweight EC fan controller for Clevo NH5xAx laptops (`long-NH55`: AMD Ryzen 7 3700X + NVIDIA GTX 1660 Ti Mobile) running Ubuntu Linux (`Asia/Shanghai` CST).
+`clevo-fanctl` is a unified EC fan + CPU frequency/boost controller for Clevo NH5xAx laptops (`long-NH55`: AMD Ryzen 7 3700X + NVIDIA GTX 1660 Ti Mobile) running Ubuntu Linux (`Asia/Shanghai` CST).
 
 ## Architecture
 
-- **Dual-schedule time-of-day policy** (`/etc/clevo-fanctl.conf`):
-  - **Sleep Quiet Window (`01:00 – 07:30` CST)**: Constant-pitch acoustic floor (`20–22%` CPU / `32–35%` GPU, acoustically matched at ~1950–2200 RPM) with zero `0%` stop-start clatter, slow asymmetric EWMA filtering (`alpha_up=0.08`, `alpha_down=0.12`), `4.0°C` cooldown hysteresis, `2%` output deadband, and gentle slew-rate limiting (`+0.5%/2s` up, `-0.34%/2s` down). A Tier-1 Soft Thermal Guard (`89°C` CPU / `80°C` GPU) smoothly ramps up to `85%` during sustained overnight backups without jarring jumps.
-  - **Daytime Cooling Window (`07:30 – 01:00` CST)**: Aggressive cooling curve (`35–100%` CPU / `42–100%` GPU), fast upward response (`alpha_up=0.25`, `+6%/2s` slew), and `3.0°C` cooldown hysteresis.
-  - **Smooth boundary transitions**: Mode switches at `01:00` and `07:30` (or via `clevo-fanctl mode`) preserve continuous filter and duty state so fan speeds glide smoothly under the active slew-rate limiter.
-- **Multi-sensor telemetry**:
-  - CPU: maximum of `EC_REG_CPU_TEMP (0x07)`, `k10temp` `Tctl` (`temp1_input`), and `Tccd1` (`temp3_input`) in millidegrees Celsius.
-  - GPU: dynamic `libnvidia-ml.so.1` (NVML) core temperature, falling back to `EC_REG_GPU_TEMP (0xCD)` if `> 0`; if unavailable, degrades gracefully via shared-heatpipe coupling instead of falsely tripping `FAN_AUTO`.
-- **Hardware reliability**:
-  - `flock` serialization (`/run/clevo-fanctl.lock`) prevents EC I/O port (`0x66/0x62`) races between daemon and `status` commands, with bounded transaction retries (3 attempts, 15ms backoff) for transient kernel `acpi_ec` contention.
-  - `CLOCK_MONOTONIC` periodic sampling (`2s`) with `30s` EC duty readback (`0xCE`/`0xCF`) to self-heal after suspend/resume drift.
-  - Line-buffered logs and atomic state snapshots (`/run/clevo-fanctl.state`).
-  - Tier-2 Thermal Emergency (`CPU >= 96°C` or `GPU >= 87°C` for 2 ticks, or `CPU >= 98°C` instant) drives active **`100%/100%`** cooling rather than handing off to native EC `auto` (which empirically caps CPU fan at 45% even at 95°C); `FAN_AUTO` is reserved for invalid CPU sensor fallback or daemon shutdown.
+- **Single unified control plane** (`clevo-quiet.service` / alias `clevo-thermal.service`, configured by `/etc/clevo-fanctl.conf`; standalone `cpu-powerlimit.service` retired):
+  - **Sleep Quiet Window (`01:00 – 07:30` CST)**:
+    - **Fans**: Acoustically matched RPM floor (`20–22%` CPU ~1950–2180 RPM / `32–35%` GPU ~2000–2190 RPM), zero `0%` stop-start clatter, slow asymmetric EWMA (`alpha_up=0.08`, `alpha_down=0.12`), `4.0°C` cooldown hysteresis, `2%` deadband, gentle slew limiter (`+0.5%/2s` up, `-0.34%/2s` down), and Tier-1 Soft Guard (`89°C CPU / 80°C GPU` -> up to `85%`).
+    - **CPU (`P2_lock`)**: `boost=0`, `governor=powersave`, `max=2.20 GHz @ 0.900V` (caps 8-core heat to ~36W / ~70.5°C).
+  - **Daytime Performance & Cooling Window (`07:30 – 01:00` CST)**:
+    - **Fans**: Strong cooling curve (`35–100%` CPU / `42–100%` GPU), `alpha_up=0.25`, `+6%/2s` slew up, `3.0°C` hysteresis.
+    - **CPU (`P0_dyn`)**: `boost=0`, `governor=schedutil`, `max=3.60 GHz` (dynamic `2.20–3.60 GHz @ 0.900–1.100V`, plus closed-loop thermal boost-shedding hook if `boost=1` is ever configured).
+  - **Smooth boundary transitions**: Mode switches at `01:00` / `07:30` or via `clevo-fanctl mode` apply CPU sysfs changes immediately while ramping fan duties smoothly without jumps.
+- **Multi-sensor telemetry & EC reliability**:
+  - CPU: max of `EC (0x07)`, `k10temp` `Tctl` (`temp1_input`), and `Tccd1` (`temp3_input`).
+  - GPU: dynamic `libnvidia-ml.so.1` (NVML), falling back to `EC (0xCD)` if `> 0` or heatpipe coupling if unavailable.
+  - `flock` serialization (`/run/clevo-fanctl.lock`) + 3x 15ms EC transaction retries + 30s EC & CPU sysfs drift self-healing.
+  - Tier-2 Thermal Emergency (`CPU >= 96°C` or `GPU >= 87°C` for 2 ticks, or `CPU >= 98°C` instant) forces `100%/100%` active cooling (since native EC `auto` caps CPU fan at 45% even at 95°C); `FAN_AUTO` is reserved for invalid CPU sensor fallback or shutdown.
 
-## Empirical NH5xAx Calibration & Verification
+## Empirical Calibration Data
 
-### Duty → RPM Mapping
+### CPU Profile Benchmark (3700X on NH5xAx, DAY Fan Curve)
 
-| Duty % | CPU Fan RPM | GPU Fan RPM | Notes |
-|---:|---:|---:|---|
-| 15% | 1380 | 944 | Lowest stable spin |
-| 18% | 1722 | 1128 | |
-| 20% | 1992 | 1283 | Sleep floor (CPU) |
-| 22% | 2204 | 1409 | |
-| 25% | 2489 | 1586 | |
-| 30% | 2986 | 1906 | ~GPU 32% (2002–2030 RPM) matches CPU 20% |
-| 35% | 3417 | 2211 | Matches CPU 22% (~2204 RPM) |
-| 40% | 3885 | 2513 | Matches CPU 25% (~2489 RPM) |
-| 45% | 4180 | 2762 | |
-| 50% | 4677 | 3058 | |
-| 60% | 5284 | 3572 | |
-| 65% | 5659 | 3823 | |
-| 80% | 6614 | 4520 | |
-| 100% | ~6614–6738 | 5417–5431 | Max cooling |
+| Profile | Idle Temp / CorW / PkgW | 1-Core SHA256 | 8-Core SHA256 | 8-Core PkgW / Peak Temp |
+|---|---|---|---|---|
+| `P2_lock` (`2.20G powersave`) | `64.1°C` / `5.38W` / `26.58W` | `264.3k/s` (`66.2°C`) | `542.3k/s` | `36.22W` / `70.5°C` |
+| `P1_dyn` (`2.80G schedutil`) | `63.4°C` / `4.94W` / `26.06W` | `343.2k/s` (`66.8°C`) | `695.5k/s` | `38.77W` / `71.8°C` |
+| **`P0_dyn` (`3.60G schedutil`)** | **`66.5°C` / `6.42W` / `27.39W`** | **`437.6k/s` (`71.0°C`)** | **`912.5k/s`** | **`47.77W` / `79.1°C`** |
+| `Stock_boost` (`boost=1`, `4.43G`) | `78.5°C` / `11.96W` / `33.01W` | `490.5k/s` (`85.0°C`) | `685.9k/s` (throttled) | `58.37W` / `94.5°C` (aborted) |
 
-### Steady-State Thermal Equilibrium (~27–31W Baseline)
+### Steady-State Fan Thermal Equilibrium (~27–31W Baseline)
 
 | CPU / GPU Duty | CPU / GPU RPM | Pkg Power | Steady CPU (k10) | Steady GPU (NVML) | Notes |
 |---|---|---:|---:|---:|---|
@@ -52,14 +43,14 @@
 ## Commands
 
 ```bash
-sudo clevo-fanctl status                 # Real-time temps, RPM, duty, active mode
-sudo clevo-fanctl mode sleep [minutes]   # Force sleep quiet profile (optional TTL)
-sudo clevo-fanctl mode day [minutes]     # Force daytime cooling profile (optional TTL)
+sudo clevo-fanctl status                 # Temps, RPM, duty, CPU freq/gov/boost & daemon state
+sudo clevo-fanctl mode sleep [minutes]   # Force sleep quiet + 2.20GHz (optional TTL)
+sudo clevo-fanctl mode day [minutes]     # Force daytime cooling + 3.60GHz schedutil
 sudo clevo-fanctl mode auto              # Clear override, return to 01:00-07:30 schedule
 sudo clevo-fanctl reload                 # Send SIGHUP to reload /etc/clevo-fanctl.conf
 sudo clevo-fanctl set <0-100>            # Manual fixed duty (stops daemon)
 sudo clevo-fanctl auto                   # Restore raw EC firmware auto
-sudo night-mode [on|off|auto]            # Combined CPU power + fan schedule helper
+sudo night-mode [on|off|auto]            # Wrapper around clevo-fanctl mode sleep|day|auto
 ```
 
 ## Build & Test
