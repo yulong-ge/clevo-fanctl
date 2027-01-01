@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "fan-config.h"
+#include "fan-ec-policy.h"
 #include "fan-policy.h"
 
 static void test_curves(void) {
@@ -306,6 +307,253 @@ static void test_cpu_policy_and_boost_shedding(void) {
     assert(b1.boost_shed_active == 0 && b1.cpu_boost == 1);
 }
 
+static void test_ec_backoff_helpers(void) {
+    assert(ec_retry_delay_ms(0, 15, 200) == 15);
+    assert(ec_retry_delay_ms(1, 15, 200) == 30);
+    assert(ec_retry_delay_ms(2, 15, 200) == 60);
+    assert(ec_retry_delay_ms(3, 15, 200) == 120);
+    assert(ec_retry_delay_ms(4, 15, 200) == 200);
+    assert(ec_retry_delay_ms(30, 15, 200) == 200); /* overflow safe */
+    assert(ec_retry_delay_ms(-1, 10, 50) == 10);
+
+    struct retry_backoff b;
+    retry_backoff_init(&b, 2, 10);
+    assert(retry_backoff_can_attempt(&b, 100) == 1);
+    assert(retry_backoff_record_failure(&b, 100) == 2);
+    assert(retry_backoff_can_attempt(&b, 101) == 0);
+    assert(retry_backoff_can_attempt(&b, 102) == 1);
+    assert(retry_backoff_record_failure(&b, 102) == 4);
+    assert(retry_backoff_record_failure(&b, 106) == 8);
+    assert(retry_backoff_record_failure(&b, 114) == 10); /* capped */
+    assert(b.fail_count == 4);
+    retry_backoff_record_success(&b);
+    assert(b.fail_count == 0);
+    assert(retry_backoff_can_attempt(&b, 0) == 1);
+}
+
+static void test_ec_on_demand_read_plan(void) {
+    struct ec_sync_policy pol = {
+        .refresh_seconds = 30,
+        .drift_tolerance_pct = 3,
+        .verify_on_write = 1,
+        .crosscheck_temp_c = 82.0,
+        .emergency_verify_seconds = 6,
+        .legacy_full_poll = 0,
+    };
+    struct ec_sync_state st;
+    ec_sync_state_init(&st, FAN_AUTO);
+
+    /* Initial tick triggers periodic verify (0x07 + 0xCE + 0xCF = 3 regs, no RPM, no 0xCD) */
+    struct ec_poll_plan p0 = ec_sync_plan_reads(&st, &pol, 100, 1, 60.0, 1, 0);
+    assert(p0.read_cpu_temp == 1 && p0.read_gpu_temp == 0 && p0.read_duties == 1 && p0.read_rpm == 0);
+    assert(ec_poll_plan_count(&p0) == 3);
+    assert(p0.reason == EC_VERIFY_PERIODIC);
+
+    ec_sync_record_duties_verified_ok(&st, 100);
+
+    /* Steady-state tick with healthy k10temp + NVML -> ZERO EC reads */
+    struct ec_poll_plan p1 = ec_sync_plan_reads(&st, &pol, 102, 1, 62.0, 1, 0);
+    assert(ec_poll_plan_count(&p1) == 0);
+    assert(p1.reason == EC_VERIFY_NONE);
+
+    /* Missing k10temp -> reads only 0x07 fallback */
+    struct ec_poll_plan p2 = ec_sync_plan_reads(&st, &pol, 104, 0, 0.0, 1, 0);
+    assert(p2.read_cpu_temp == 1 && p2.read_gpu_temp == 0 && p2.read_duties == 0 && p2.read_rpm == 0);
+    assert(p2.reason == EC_VERIFY_FALLBACK);
+
+    /* Missing NVML -> reads only 0xCD fallback */
+    struct ec_poll_plan p3 = ec_sync_plan_reads(&st, &pol, 104, 1, 62.0, 0, 0);
+    assert(p3.read_cpu_temp == 0 && p3.read_gpu_temp == 1 && p3.read_duties == 0 && p3.read_rpm == 0);
+
+    /* Hot-zone crosscheck -> reads 0x07 only */
+    struct ec_poll_plan p4 = ec_sync_plan_reads(&st, &pol, 106, 1, 84.0, 1, 0);
+    assert(p4.read_cpu_temp == 1 && p4.read_duties == 0 && p4.read_rpm == 0);
+    assert(p4.reason == EC_VERIFY_CROSSCHECK);
+
+    /* Write schedules post-write readback of duties only (0xCE/0xCF = 2 regs) */
+    ec_sync_record_write_ok(&st, &pol, 108, 42, 50, FAN_AUTO, 0);
+    assert(st.pending_readback == 1);
+    struct ec_poll_plan p5 = ec_sync_plan_reads(&st, &pol, 110, 1, 62.0, 1, 0);
+    assert(p5.read_cpu_temp == 0 && p5.read_duties == 1 && p5.read_rpm == 0);
+    assert(p5.reason == EC_VERIFY_READBACK);
+    ec_sync_record_duties_verified_ok(&st, 110);
+    assert(st.pending_readback == 0);
+
+    /* Periodic verify fires after refresh_seconds (110 + 30 = 140) */
+    struct ec_poll_plan p6 = ec_sync_plan_reads(&st, &pol, 139, 1, 62.0, 1, 0);
+    assert(ec_poll_plan_count(&p6) == 0);
+    struct ec_poll_plan p7 = ec_sync_plan_reads(&st, &pol, 140, 1, 62.0, 1, 0);
+    assert(p7.read_cpu_temp == 1 && p7.read_duties == 1 && p7.read_rpm == 0);
+    assert(p7.reason == EC_VERIFY_PERIODIC);
+
+    /* Emergency verifies faster (emergency_verify_seconds = 6) */
+    struct ec_poll_plan p8 = ec_sync_plan_reads(&st, &pol, 116, 1, 96.0, 1, 1);
+    assert(p8.read_cpu_temp == 1 && p8.read_duties == 1 && p8.read_rpm == 0);
+    assert(p8.reason == EC_VERIFY_EMERGENCY);
+
+    /* Legacy full-poll fallback reads all 8 registers */
+    pol.legacy_full_poll = 1;
+    struct ec_poll_plan p9 = ec_sync_plan_reads(&st, &pol, 111, 1, 62.0, 1, 0);
+    assert(ec_poll_plan_count(&p9) == 8);
+    assert(p9.reason == EC_VERIFY_LEGACY_FULL);
+}
+
+static void test_ec_on_demand_write_and_emergency_resync(void) {
+    struct ec_sync_policy pol = {
+        .refresh_seconds = 30,
+        .drift_tolerance_pct = 3,
+        .verify_on_write = 1,
+        .crosscheck_temp_c = 82.0,
+        .emergency_verify_seconds = 6,
+        .legacy_full_poll = 0,
+    };
+    struct ec_sync_state st;
+    ec_sync_state_init(&st, FAN_AUTO);
+
+    /* First non-auto target writes immediately */
+    struct ec_write_plan w0 = ec_sync_plan_write(&st, &pol, 100, 42, 50, FAN_AUTO, 0, 0, 0, 0);
+    assert(w0.need_write == 1 && w0.is_resync == 0 && w0.restore_auto == 0);
+    ec_sync_record_write_ok(&st, &pol, 100, 42, 50, FAN_AUTO, 0);
+
+    /* Readback within tolerance (< 3%) -> NO blind write */
+    struct ec_write_plan w1 = ec_sync_plan_write(&st, &pol, 130, 42, 50, FAN_AUTO, 0, 1, 44, 49);
+    assert(w1.need_write == 0 && w1.resync_deferred == 0);
+
+    /* Drift >= 3% -> first resync writes immediately */
+    struct ec_write_plan w2 = ec_sync_plan_write(&st, &pol, 132, 42, 50, FAN_AUTO, 0, 1, 38, 50);
+    assert(w2.need_write == 1 && w2.is_resync == 1 && w2.cpu_drift == 4);
+    ec_sync_record_write_ok(&st, &pol, 132, 42, 50, FAN_AUTO, 1);
+    assert(st.resync_streak == 1);
+
+    /* Second consecutive mismatch engages backoff so a stubborn EC is not spammed */
+    struct ec_write_plan w3 = ec_sync_plan_write(&st, &pol, 134, 42, 50, FAN_AUTO, 0, 1, 35, 50);
+    assert(w3.need_write == 1 && w3.is_resync == 1);
+    ec_sync_record_write_ok(&st, &pol, 134, 42, 50, FAN_AUTO, 1);
+    assert(st.resync_streak == 2);
+    struct ec_write_plan w4 = ec_sync_plan_write(&st, &pol, 136, 42, 50, FAN_AUTO, 0, 1, 35, 50);
+    assert(w4.need_write == 0 && w4.resync_deferred == 1);
+
+    /* Emergency MUST override resync backoff and immediately re-assert 100%/100%! */
+    struct ec_write_plan w5 = ec_sync_plan_write(&st, &pol, 136, 100, 100, FAN_AUTO, 1, 1, 45, 45);
+    assert(w5.need_write == 1 && w5.is_resync == 0); /* duty changed from 42/50 to 100/100 */
+    ec_sync_record_write_ok(&st, &pol, 136, 100, 100, FAN_AUTO, 0);
+    ec_sync_record_write_ok(&st, &pol, 138, 100, 100, FAN_AUTO, 1);
+    ec_sync_record_write_ok(&st, &pol, 140, 100, 100, FAN_AUTO, 1);
+    assert(st.resync_streak == 2 && st.next_resync_allowed_sec > 140);
+    struct ec_write_plan w6 = ec_sync_plan_write(&st, &pol, 142, 100, 100, FAN_AUTO, 1, 1, 45, 100);
+    assert(w6.need_write == 1 && w6.is_resync == 1 && w6.resync_deferred == 0);
+
+    /* FAN_AUTO transition restores auto once */
+    struct ec_write_plan w7 = ec_sync_plan_write(&st, &pol, 150, FAN_AUTO, FAN_AUTO, FAN_AUTO, 1, 0, 0, 0);
+    assert(w7.need_write == 1 && w7.restore_auto == 1);
+    ec_sync_record_write_ok(&st, &pol, 150, FAN_AUTO, FAN_AUTO, FAN_AUTO, 0);
+    struct ec_write_plan w8 = ec_sync_plan_write(&st, &pol, 152, FAN_AUTO, FAN_AUTO, FAN_AUTO, 1, 0, 0, 0);
+    assert(w8.need_write == 0);
+}
+
+static void test_gpu_power_anomaly_detector(void) {
+    /* Healthy 80W, idle */
+    struct gpu_power_eval e0 = gpu_power_evaluate(GPU_PWR_UNAVAILABLE, 1, 80.0, 1, 0x1ULL, 1, 48.0, 50.0, 75.0);
+    assert(e0.status == GPU_PWR_OK && e0.changed == 1 && e0.low_limit == 0 && e0.cold_throttle == 0);
+
+    /* Same state -> edge-triggered changed == 0 */
+    struct gpu_power_eval e1 = gpu_power_evaluate(e0.status, 1, 80.0, 1, 0x1ULL, 1, 50.0, 50.0, 75.0);
+    assert(e1.status == GPU_PWR_OK && e1.changed == 0);
+
+    /* Reproduced LON-56 / item 128 signature: 10W + SW Power Cap + SW Thermal Slowdown at 46C */
+    struct gpu_power_eval e2 = gpu_power_evaluate(e1.status, 1, 10.0, 1,
+                                                  GPU_THROTTLE_SW_POWER_CAP | GPU_THROTTLE_SW_THERMAL,
+                                                  1, 46.0, 50.0, 75.0);
+    assert(e2.status == GPU_PWR_LOW_AND_THROTTLE && e2.changed == 1);
+    assert(e2.low_limit == 1 && e2.cold_throttle == 1);
+
+    /* High-temp thermal throttle at 88C with 80W limit must NOT trigger cold-throttle alert */
+    struct gpu_power_eval e3 = gpu_power_evaluate(GPU_PWR_OK, 1, 80.0, 1,
+                                                  GPU_THROTTLE_SW_THERMAL,
+                                                  1, 88.0, 50.0, 75.0);
+    assert(e3.status == GPU_PWR_OK && e3.changed == 0);
+
+    /* Low limit alone without throttle flags */
+    struct gpu_power_eval e4 = gpu_power_evaluate(GPU_PWR_OK, 1, 25.0, 0, 0, 1, 50.0, 50.0, 75.0);
+    assert(e4.status == GPU_PWR_LIMIT_LOW && e4.changed == 1);
+
+    /* Unavailable symbols degrade cleanly */
+    struct gpu_power_eval e5 = gpu_power_evaluate(GPU_PWR_OK, 0, -1.0, 0, 0, 1, 50.0, 50.0, 75.0);
+    assert(e5.status == GPU_PWR_UNAVAILABLE && e5.changed == 1);
+}
+
+static void test_extended_config_parser(void) {
+    const char *good =
+        "[general]\n"
+        "ec_verify_on_write = 0\n"
+        "ec_drift_tolerance_pct = 5\n"
+        "ec_crosscheck_temp_c = 80.0\n"
+        "ec_emergency_verify_seconds = 4\n"
+        "ec_retry_attempts = 4\n"
+        "ec_retry_base_ms = 20\n"
+        "ec_fail_exit_streak = 7\n"
+        "ec_legacy_full_poll = 1\n"
+        "gpu_power_probe_seconds = 120\n"
+        "gpu_power_warn_watts = 45.0\n"
+        "gpu_power_warn_temp_c = 70.0\n";
+    struct fan_config cfg;
+    char err[256] = {0};
+    FILE *fp = fmemopen((void *)good, strlen(good), "r");
+    assert(fp != NULL);
+    assert(fan_config_load_stream(fp, &cfg, err, sizeof(err)) == 0);
+    fclose(fp);
+    assert(cfg.ec_verify_on_write == 0);
+    assert(cfg.ec_drift_tolerance_pct == 5);
+    assert(fabs(cfg.ec_crosscheck_temp_c - 80.0) < 1e-6);
+    assert(cfg.ec_emergency_verify_seconds == 4);
+    assert(cfg.ec_retry_attempts == 4);
+    assert(cfg.ec_retry_base_ms == 20);
+    assert(cfg.ec_fail_exit_streak == 7);
+    assert(cfg.ec_legacy_full_poll == 1);
+    assert(cfg.gpu_power_probe_seconds == 120);
+    assert(fabs(cfg.gpu_power_warn_watts - 45.0) < 1e-6);
+    assert(fabs(cfg.gpu_power_warn_temp_c - 70.0) < 1e-6);
+
+    const char *bad_tol = "[general]\nec_drift_tolerance_pct = 0\n";
+    fp = fmemopen((void *)bad_tol, strlen(bad_tol), "r");
+    assert(fan_config_load_stream(fp, &cfg, err, sizeof(err)) != 0);
+    fclose(fp);
+
+    const char *bad_legacy = "[general]\nec_legacy_full_poll = 2\n";
+    fp = fmemopen((void *)bad_legacy, strlen(bad_legacy), "r");
+    assert(fan_config_load_stream(fp, &cfg, err, sizeof(err)) != 0);
+    fclose(fp);
+
+    const char *bad_retry = "[general]\nec_retry_attempts = 9\n";
+    fp = fmemopen((void *)bad_retry, strlen(bad_retry), "r");
+    assert(fan_config_load_stream(fp, &cfg, err, sizeof(err)) != 0);
+    fclose(fp);
+
+    /* GPU-only soft guard edge case works safely */
+    struct fan_config sg_cfg;
+    fan_config_init_defaults(&sg_cfg);
+    sg_cfg.sleep_profile.soft_guard_cpu_c = 0.0;
+    sg_cfg.sleep_profile.soft_guard_exit_cpu_c = 0.0;
+    sg_cfg.sleep_profile.soft_guard_gpu_c = 80.0;
+    sg_cfg.sleep_profile.soft_guard_exit_gpu_c = 74.0;
+    struct fan_controller sg_ctrl = {0};
+    struct fan_decision sgd = {0};
+    for (int i = 0; i < 15; ++i) {
+        sgd = fan_controller_step(&sg_ctrl, &sg_cfg, 65.0, 1, 82.0, 1, FAN_MODE_SLEEP);
+    }
+    assert(sgd.soft_guard_active == 1);
+    assert(sgd.gpu_duty > (int)sg_cfg.sleep_profile.max_gpu_duty);
+
+    /* Overlong line rejection */
+    char long_line[1200];
+    memset(long_line, 'a', sizeof(long_line) - 2);
+    long_line[sizeof(long_line) - 2] = '\n';
+    long_line[sizeof(long_line) - 1] = '\0';
+    fp = fmemopen(long_line, strlen(long_line), "r");
+    assert(fan_config_load_stream(fp, &cfg, err, sizeof(err)) != 0);
+    fclose(fp);
+}
+
 int main(void) {
     test_curves();
     test_schedule();
@@ -317,6 +565,11 @@ int main(void) {
     test_mode_transition_smoothness();
     test_config_parser();
     test_cpu_policy_and_boost_shedding();
-    puts("All 10 adaptive fan & CPU power policy test suites passed.");
+    test_ec_backoff_helpers();
+    test_ec_on_demand_read_plan();
+    test_ec_on_demand_write_and_emergency_resync();
+    test_gpu_power_anomaly_detector();
+    test_extended_config_parser();
+    puts("All 15 adaptive fan, EC scheduling & CPU power policy test suites passed.");
     return 0;
 }

@@ -13,10 +13,21 @@
     - **CPU (`P0_dyn`)**: `boost=0`, `governor=schedutil`, `max=3.60 GHz` (dynamic `2.20–3.60 GHz @ 0.900–1.100V`, plus closed-loop thermal boost-shedding hook if `boost=1` is ever configured).
   - **Smooth boundary transitions**: Mode switches at `01:00` / `07:30` or via `clevo-fanctl mode` apply CPU sysfs changes immediately while ramping fan duties smoothly without jumps.
 - **Multi-sensor telemetry & EC reliability**:
-  - CPU: max of `EC (0x07)`, `k10temp` `Tctl` (`temp1_input`), and `Tccd1` (`temp3_input`).
-  - GPU: dynamic `libnvidia-ml.so.1` (NVML), falling back to `EC (0xCD)` if `> 0` or heatpipe coupling if unavailable.
-  - `flock` serialization (`/run/clevo-fanctl.lock`) + 3x 15ms EC transaction retries + 30s EC & CPU sysfs drift self-healing.
-  - Tier-2 Thermal Emergency (`CPU >= 96°C` or `GPU >= 87°C` for 2 ticks, or `CPU >= 98°C` instant) forces `100%/100%` active cooling (since native EC `auto` caps CPU fan at 45% even at 95°C); `FAN_AUTO` is reserved for invalid CPU sensor fallback or shutdown.
+  - Zero-EC-traffic sensors are polled first every tick: CPU via `k10temp` (`Tctl` / `Tccd1`) and GPU via dynamic read-only `libnvidia-ml.so.1` (NVML, with exponential retry backoff on failure).
+  - On-demand EC polling: RPM registers (`0xD0..0xD3`) are only read by `clevo-fanctl status` (never in steady-state daemon ticks); `0xCD` (GPU temp) is only read when NVML fails; `0x07` (CPU temp) is read on `k10temp` fallback, periodic cross-check (`ec_refresh_seconds`), hot-zone cross-check (`ec_crosscheck_temp_c`), or Tier-2 emergency. This reduces steady-state raw EC reads from 8 per 2s tick (`4.0 reads/s`) to 3 per `30s` verify cycle (`0.1 reads/s`, ~97.5% reduction).
+  - On-demand EC writes: `0x99` is written only when the target duty changes or EC duty readback (`0xCE`/`0xCF`) drifts by `>= ec_drift_tolerance_pct` (default `3%`), including during Tier-2 emergency (where drift recovery overrides normal resync backoff). `ec_verify_on_write = 1` confirms duty readback on the following tick.
+  - Safe EC contention handling: `/run/clevo-fanctl.lock` (`flock`) serializes cooperating `clevo-fanctl` processes, transactions fail closed if locking fails, `OBF == 1` before issuing a command triggers backoff (`EC_ERR_CONTENTION`) instead of draining kernel `acpi_ec` bytes, and retries use exponential backoff (`ec_retry_attempts`, `ec_retry_base_ms`). Set `ec_legacy_full_poll = 1` to fall back to legacy per-tick 8-register polling if needed.
+  - Monotonic timers (`CLOCK_MONOTONIC`) drive EC verify, CPU sysfs drift check, NVML/CPU retry backoffs, state writes, and optional read-only NVML GPU power-limit/throttle anomaly probing (`gpu_power_probe_seconds`, `gpu_power_warn_watts`, `gpu_power_warn_temp_c`).
+  - Tier-2 Thermal Emergency (`CPU >= 96°C` or `GPU >= 87°C` for 2 ticks, or `CPU >= 98°C` instant) forces `100%/100%` active cooling (since native EC `auto` caps CPU fan at 45% even at 95°C); `FAN_AUTO` is reserved for invalid CPU sensor fallback, repeated EC failure exit, or shutdown.
+
+## Kernel EC Interface Assessment (NH5xAx BIOS `1.07.07`, Kernel `6.8.0-149-generic`)
+
+Read-only audit findings on `long-NH55` (`Lockdown: [none]`, `SecureBoot disabled`):
+
+- **`tuxedo-drivers` / `tuxedo-keyboard` / `clevo_acpi` / `clevo-xsm-wmi` / `system76-acpi-dkms`**: Not loaded, not shipped in kernel modules, and not in configured apt repositories. WMI device GUIDs `ABBC0F6A..ABBC0F6D-8EA1-11D1-00A0-C90629100000` are present under `PNP0C14:01`/`PNP0C14:02`, suggesting a future kernel WMI driver (e.g., `tuxedo-drivers`) may be viable, though ACPI method compatibility could not be verified without root DSDT disassembly or driver installation.
+- **`hwmon`**: Exposes `k10temp`, `acpitz`, `nvme`, `iwlwifi_1`, `BAT0`, and `AC`. No `fan*` or `pwm*` nodes exist, so hwmon cannot control fans or read RPM.
+- **`ec_sys`**: Module exists (`CONFIG_ACPI_EC_DEBUGFS=m`) but is not loaded, and `/sys/kernel/debug/ec` is root-only. Even when loaded, `ec_sys` only accesses EC RAM bytes (not command port `0x99`) and its `write_support` modinfo warns it is dangerous.
+- **Direct `0x66/0x62` I/O ports (`ioperm`)**: Kept as the active fan-control backend because no in-box kernel driver controls NH5xAx fans. **Limitation**: userspace `flock` does not acquire the kernel `acpi_ec` mutex, and `ioperm` requires root with SecureBoot/lockdown disabled.
 
 ## Empirical Calibration Data
 
@@ -43,7 +54,8 @@
 ## Commands
 
 ```bash
-sudo clevo-fanctl status                 # Temps, RPM, duty, CPU freq/gov/boost & daemon state
+clevo-fanctl check-config /etc/clevo-fanctl.conf  # Validate config (no root/EC access)
+sudo clevo-fanctl status                 # Temps, RPM, GPU power limit, duty & daemon state
 sudo clevo-fanctl mode sleep [minutes]   # Force sleep quiet + 2.20GHz (optional TTL)
 sudo clevo-fanctl mode day [minutes]     # Force daytime cooling + 3.60GHz schedutil
 sudo clevo-fanctl mode auto              # Clear override, return to 01:00-07:30 schedule

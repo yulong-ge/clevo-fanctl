@@ -14,6 +14,14 @@ enum {
     FAN_MAX_CURVE_POINTS = 8,
     FAN_DEFAULT_SAMPLE_SECONDS = 2,
     FAN_DEFAULT_EC_REFRESH_SECONDS = 30,
+    FAN_DEFAULT_EC_VERIFY_ON_WRITE = 1,
+    FAN_DEFAULT_EC_DRIFT_TOLERANCE_PCT = 3,
+    FAN_DEFAULT_EC_EMERGENCY_VERIFY_SECONDS = 6,
+    FAN_DEFAULT_EC_RETRY_ATTEMPTS = 3,
+    FAN_DEFAULT_EC_RETRY_BASE_MS = 15,
+    FAN_DEFAULT_EC_FAIL_EXIT_STREAK = 5,
+    FAN_DEFAULT_EC_LEGACY_FULL_POLL = 0,
+    FAN_DEFAULT_GPU_POWER_PROBE_SECONDS = 60,
 };
 
 enum fan_mode {
@@ -81,6 +89,18 @@ struct fan_schedule {
 struct fan_config {
     int sample_seconds;
     int ec_refresh_seconds;
+    int ec_verify_on_write;
+    int ec_drift_tolerance_pct;
+    double ec_crosscheck_temp_c;
+    int ec_emergency_verify_seconds;
+    int ec_retry_attempts;
+    int ec_retry_base_ms;
+    int ec_fail_exit_streak;
+    int ec_legacy_full_poll;
+
+    int gpu_power_probe_seconds;
+    double gpu_power_warn_watts;
+    double gpu_power_warn_temp_c;
 
     double crit_cpu_c;
     double crit_gpu_c;
@@ -225,6 +245,17 @@ static inline void fan_config_init_defaults(struct fan_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->sample_seconds = FAN_DEFAULT_SAMPLE_SECONDS;
     cfg->ec_refresh_seconds = FAN_DEFAULT_EC_REFRESH_SECONDS;
+    cfg->ec_verify_on_write = FAN_DEFAULT_EC_VERIFY_ON_WRITE;
+    cfg->ec_drift_tolerance_pct = FAN_DEFAULT_EC_DRIFT_TOLERANCE_PCT;
+    cfg->ec_crosscheck_temp_c = 82.0;
+    cfg->ec_emergency_verify_seconds = FAN_DEFAULT_EC_EMERGENCY_VERIFY_SECONDS;
+    cfg->ec_retry_attempts = FAN_DEFAULT_EC_RETRY_ATTEMPTS;
+    cfg->ec_retry_base_ms = FAN_DEFAULT_EC_RETRY_BASE_MS;
+    cfg->ec_fail_exit_streak = FAN_DEFAULT_EC_FAIL_EXIT_STREAK;
+    cfg->ec_legacy_full_poll = FAN_DEFAULT_EC_LEGACY_FULL_POLL;
+    cfg->gpu_power_probe_seconds = FAN_DEFAULT_GPU_POWER_PROBE_SECONDS;
+    cfg->gpu_power_warn_watts = 50.0;
+    cfg->gpu_power_warn_temp_c = 75.0;
 
     cfg->crit_cpu_c = 96.0;
     cfg->crit_gpu_c = 87.0;
@@ -499,11 +530,11 @@ static inline struct fan_decision fan_controller_step(struct fan_controller *ctr
     }
 
     /* Tier-1 Soft Thermal Guard */
-    if (prof->soft_guard_cpu_c > 0.0) {
-        int guard_trigger = (ctrl->t_cpu_fast >= prof->soft_guard_cpu_c) ||
+    if (prof->soft_guard_cpu_c > 0.0 || prof->soft_guard_gpu_c > 0.0) {
+        int guard_trigger = (prof->soft_guard_cpu_c > 0.0 && ctrl->t_cpu_fast >= prof->soft_guard_cpu_c) ||
                             (gpu_ok && prof->soft_guard_gpu_c > 0.0 && ctrl->t_gpu_fast >= prof->soft_guard_gpu_c);
-        int guard_clear = (ctrl->t_cpu_fast <= prof->soft_guard_exit_cpu_c) &&
-                          (!gpu_ok || prof->soft_guard_exit_gpu_c <= 0.0 || ctrl->t_gpu_fast <= prof->soft_guard_exit_gpu_c);
+        int guard_clear = (prof->soft_guard_cpu_c <= 0.0 || ctrl->t_cpu_fast <= prof->soft_guard_exit_cpu_c) &&
+                          (!gpu_ok || prof->soft_guard_gpu_c <= 0.0 || ctrl->t_gpu_fast <= prof->soft_guard_exit_gpu_c);
         if (!ctrl->soft_guard_active && guard_trigger) {
             ctrl->soft_guard_active = 1;
         } else if (ctrl->soft_guard_active && guard_clear) {
@@ -527,12 +558,14 @@ static inline struct fan_decision fan_controller_step(struct fan_controller *ctr
         if (prof->soft_guard_max_duty > eff_max_gpu) eff_max_gpu = prof->soft_guard_max_duty;
         if (prof->soft_guard_slew_up > slew_up) slew_up = prof->soft_guard_slew_up;
 
-        double span_cpu = cfg->crit_cpu_c - prof->soft_guard_exit_cpu_c;
-        double frac_cpu = (span_cpu > 0.5)
-            ? fan_clamp((ctrl->t_cpu_fast - prof->soft_guard_exit_cpu_c) / span_cpu, 0.0, 1.0)
-            : 1.0;
-        double guard_cpu = prof->max_cpu_duty + frac_cpu * (eff_max_cpu - prof->max_cpu_duty);
-        if (guard_cpu > raw_cpu) raw_cpu = guard_cpu;
+        if (prof->soft_guard_cpu_c > 0.0) {
+            double span_cpu = cfg->crit_cpu_c - prof->soft_guard_exit_cpu_c;
+            double frac_cpu = (span_cpu > 0.5)
+                ? fan_clamp((ctrl->t_cpu_fast - prof->soft_guard_exit_cpu_c) / span_cpu, 0.0, 1.0)
+                : 1.0;
+            double guard_cpu = prof->max_cpu_duty + frac_cpu * (eff_max_cpu - prof->max_cpu_duty);
+            if (guard_cpu > raw_cpu) raw_cpu = guard_cpu;
+        }
 
         if (gpu_ok && prof->soft_guard_gpu_c > 0.0) {
             double span_gpu = cfg->crit_gpu_c - prof->soft_guard_exit_gpu_c;
