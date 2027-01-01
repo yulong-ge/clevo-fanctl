@@ -9,10 +9,10 @@ INSTALL_PATH = /usr/local/bin
 
 all: $(TARGET)
 
-$(TARGET): $(SRC) fan-policy.h fan-config.h
+$(TARGET): $(SRC) fan-policy.h fan-config.h fan-ec-policy.h
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
 
-test: fan-policy-test.c fan-policy.h fan-config.h
+test: fan-policy-test.c fan-policy.h fan-config.h fan-ec-policy.h
 	@set -eu; test_binary=$$(mktemp); trap 'rm -f "$$test_binary"' EXIT; \
 	$(CC) $(CFLAGS) -o "$$test_binary" fan-policy-test.c -lm; "$$test_binary"
 

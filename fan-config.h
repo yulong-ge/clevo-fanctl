@@ -163,6 +163,50 @@ static inline int fan_config_validate(const struct fan_config *cfg, char *errbuf
         snprintf(errbuf, errlen, "ec_refresh_seconds out of [5,600]");
         return -1;
     }
+    if (cfg->ec_verify_on_write != 0 && cfg->ec_verify_on_write != 1) {
+        snprintf(errbuf, errlen, "ec_verify_on_write must be 0 or 1");
+        return -1;
+    }
+    if (cfg->ec_drift_tolerance_pct < 1 || cfg->ec_drift_tolerance_pct > 15) {
+        snprintf(errbuf, errlen, "ec_drift_tolerance_pct out of [1,15]");
+        return -1;
+    }
+    if (cfg->ec_crosscheck_temp_c < 0.0 || cfg->ec_crosscheck_temp_c > 105.0) {
+        snprintf(errbuf, errlen, "ec_crosscheck_temp_c out of [0,105]");
+        return -1;
+    }
+    if (cfg->ec_emergency_verify_seconds < 2 || cfg->ec_emergency_verify_seconds > 60) {
+        snprintf(errbuf, errlen, "ec_emergency_verify_seconds out of [2,60]");
+        return -1;
+    }
+    if (cfg->ec_retry_attempts < 1 || cfg->ec_retry_attempts > 5) {
+        snprintf(errbuf, errlen, "ec_retry_attempts out of [1,5]");
+        return -1;
+    }
+    if (cfg->ec_retry_base_ms < 5 || cfg->ec_retry_base_ms > 100) {
+        snprintf(errbuf, errlen, "ec_retry_base_ms out of [5,100]");
+        return -1;
+    }
+    if (cfg->ec_fail_exit_streak < 1 || cfg->ec_fail_exit_streak > 20) {
+        snprintf(errbuf, errlen, "ec_fail_exit_streak out of [1,20]");
+        return -1;
+    }
+    if (cfg->ec_legacy_full_poll != 0 && cfg->ec_legacy_full_poll != 1) {
+        snprintf(errbuf, errlen, "ec_legacy_full_poll must be 0 or 1");
+        return -1;
+    }
+    if (cfg->gpu_power_probe_seconds < 0 || cfg->gpu_power_probe_seconds > 3600) {
+        snprintf(errbuf, errlen, "gpu_power_probe_seconds out of [0,3600]");
+        return -1;
+    }
+    if (cfg->gpu_power_warn_watts < 0.0 || cfg->gpu_power_warn_watts > 500.0) {
+        snprintf(errbuf, errlen, "gpu_power_warn_watts out of [0,500]");
+        return -1;
+    }
+    if (cfg->gpu_power_warn_temp_c < 0.0 || cfg->gpu_power_warn_temp_c > 105.0) {
+        snprintf(errbuf, errlen, "gpu_power_warn_temp_c out of [0,105]");
+        return -1;
+    }
     if (cfg->crit_exit_cpu_c >= cfg->crit_cpu_c || cfg->crit_exit_gpu_c >= cfg->crit_gpu_c) {
         snprintf(errbuf, errlen, "crit_exit must be strictly below crit threshold");
         return -1;
@@ -207,6 +251,11 @@ static inline int fan_config_load_stream(FILE *fp, struct fan_config *cfg,
 
     while (fgets(line, sizeof(line), fp) != NULL) {
         lineno++;
+        size_t raw_len = strlen(line);
+        if (raw_len == sizeof(line) - 1 && line[raw_len - 1] != '\n' && !feof(fp)) {
+            snprintf(errbuf, errlen, "line %d: line exceeds maximum length (%zu)", lineno, sizeof(line) - 1);
+            return -1;
+        }
         char *hash = strchr(line, '#');
         if (hash) *hash = '\0';
         char *semi = strchr(line, ';');
@@ -253,6 +302,28 @@ static inline int fan_config_load_stream(FILE *fp, struct fan_config *cfg,
                 rc = fan_cfg_parse_int(val, 1, 30, &cfg->sample_seconds);
             else if (strcmp(key, "ec_refresh_seconds") == 0)
                 rc = fan_cfg_parse_int(val, 5, 600, &cfg->ec_refresh_seconds);
+            else if (strcmp(key, "ec_verify_on_write") == 0)
+                rc = fan_cfg_parse_int(val, 0, 1, &cfg->ec_verify_on_write);
+            else if (strcmp(key, "ec_drift_tolerance_pct") == 0)
+                rc = fan_cfg_parse_int(val, 1, 15, &cfg->ec_drift_tolerance_pct);
+            else if (strcmp(key, "ec_crosscheck_temp_c") == 0)
+                rc = fan_cfg_parse_double(val, 0.0, 105.0, &cfg->ec_crosscheck_temp_c);
+            else if (strcmp(key, "ec_emergency_verify_seconds") == 0)
+                rc = fan_cfg_parse_int(val, 2, 60, &cfg->ec_emergency_verify_seconds);
+            else if (strcmp(key, "ec_retry_attempts") == 0)
+                rc = fan_cfg_parse_int(val, 1, 5, &cfg->ec_retry_attempts);
+            else if (strcmp(key, "ec_retry_base_ms") == 0)
+                rc = fan_cfg_parse_int(val, 5, 100, &cfg->ec_retry_base_ms);
+            else if (strcmp(key, "ec_fail_exit_streak") == 0)
+                rc = fan_cfg_parse_int(val, 1, 20, &cfg->ec_fail_exit_streak);
+            else if (strcmp(key, "ec_legacy_full_poll") == 0)
+                rc = fan_cfg_parse_int(val, 0, 1, &cfg->ec_legacy_full_poll);
+            else if (strcmp(key, "gpu_power_probe_seconds") == 0)
+                rc = fan_cfg_parse_int(val, 0, 3600, &cfg->gpu_power_probe_seconds);
+            else if (strcmp(key, "gpu_power_warn_watts") == 0)
+                rc = fan_cfg_parse_double(val, 0.0, 500.0, &cfg->gpu_power_warn_watts);
+            else if (strcmp(key, "gpu_power_warn_temp_c") == 0)
+                rc = fan_cfg_parse_double(val, 0.0, 105.0, &cfg->gpu_power_warn_temp_c);
             else if (strcmp(key, "crit_cpu_c") == 0)
                 rc = fan_cfg_parse_double(val, 70.0, 105.0, &cfg->crit_cpu_c);
             else if (strcmp(key, "crit_gpu_c") == 0)
